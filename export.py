@@ -10,22 +10,19 @@ import os
 import json
 import time
 import uuid
+import re
+import hashlib
 from pathlib import Path
 from datetime import datetime
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from playwright.sync_api import sync_playwright
 import requests
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 EMAIL = os.environ.get('MONICA_EMAIL', '')
 PASSWORD = os.environ.get('MONICA_PASSWORD', '')
-
-if not EMAIL or not PASSWORD:
-    print('ERROR: 请设置环境变量 MONICA_EMAIL 和 MONICA_PASSWORD', flush=True)
-    print('  export MONICA_EMAIL="your@email.com"', flush=True)
-    print('  export MONICA_PASSWORD="your_password"', flush=True)
-    sys.exit(1)
+REFRESH = os.environ.get('MONICA_REFRESH', '').lower() in ('1', 'true', 'yes')
 
 WORK_DIR = Path(__file__).parent / 'data'
 SESSIONS_FILE = WORK_DIR / 'sessions.json'
@@ -69,11 +66,36 @@ def login_and_get_cookies():
         cookies = ctx.cookies()
         browser.close()
 
+    required = {'session_id', 'oauth_session'}
+    cookie_names = {cookie['name'] for cookie in cookies}
+    if not required.intersection(cookie_names):
+        raise RuntimeError(
+            'Login cookies were not found; verify credentials and Monica login page changes.'
+        )
+
     return cookies
+
+
+def safe_conversation_id(conversation_id):
+    """Create a safe, deterministic cache filename for a conversation ID."""
+    if not conversation_id:
+        raise ValueError('Conversation ID is required')
+    sanitized = re.sub(r'[^A-Za-z0-9_.-]', '_', str(conversation_id))
+    digest = hashlib.sha256(str(conversation_id).encode('utf-8')).hexdigest()[:12]
+    return f'{sanitized[:80]}-{digest}'
 
 
 def make_api_session(cookies):
     s = requests.Session()
+    retries = Retry(
+        total=3,
+        connect=3,
+        read=3,
+        backoff_factor=0.5,
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset({'POST'}),
+    )
+    s.mount('https://', HTTPAdapter(max_retries=retries))
     s.headers.update({
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
         'Content-Type': 'application/json',
@@ -103,7 +125,7 @@ def fetch_all_sessions(api):
 
         resp = api.post(url, json=body,
                         headers={'connect-protocol-version': '1'},
-                        verify=False, timeout=30)
+                        timeout=30)
         if resp.status_code != 200:
             log(f'  ListSessions HTTP {resp.status_code}')
             break
@@ -139,7 +161,7 @@ def fetch_messages(api, conv_id):
 
     while True:
         body = {"limit": limit, "offset": offset, "conversation_id": conv_id}
-        resp = api.post(url, json=body, verify=False, timeout=30)
+        resp = api.post(url, json=body, timeout=30)
 
         if resp.status_code != 200:
             log(f'    HTTP {resp.status_code}')
@@ -216,7 +238,7 @@ def build_markdown(sessions, msgs_dir, output_path):
     session_messages = []
     for sess in sessions:
         uid = sess.get('uid', sess.get('conversationId', ''))
-        safe_id = uid.replace(':', '_')
+        safe_id = safe_conversation_id(uid) if uid else 'unknown'
         msg_file = msgs_dir / f'{safe_id}.json'
         msgs = []
         if msg_file.exists():
@@ -226,7 +248,7 @@ def build_markdown(sessions, msgs_dir, output_path):
 
     lines = [
         '# Monica.im 全量对话记录\n\n',
-        f'- **账号**: {EMAIL}\n',
+        '- **账号**: 已登录账号\n',
         f'- **导出时间**: {now}\n',
         f'- **对话总数**: {len(sessions)}\n',
         f'- **消息总数**: {total_msgs}\n\n',
@@ -291,6 +313,12 @@ def build_markdown(sessions, msgs_dir, output_path):
 
 
 def main():
+    if not EMAIL or not PASSWORD:
+        print('ERROR: 请设置环境变量 MONICA_EMAIL 和 MONICA_PASSWORD', flush=True)
+        print('  export MONICA_EMAIL="your@email.com"', flush=True)
+        print('  export MONICA_PASSWORD="your_password"', flush=True)
+        sys.exit(1)
+
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     MSGS_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -304,7 +332,7 @@ def main():
     api = make_api_session(cookies)
 
     # Step 2: Session list
-    if SESSIONS_FILE.exists():
+    if SESSIONS_FILE.exists() and not REFRESH:
         sessions = json.loads(SESSIONS_FILE.read_text('utf-8'))
         log(f'[2/4] 已有缓存 sessions.json，共 {len(sessions)} 个对话')
     else:
@@ -325,10 +353,10 @@ def main():
     for i, sess in enumerate(sessions):
         uid = sess.get('uid', sess.get('conversationId', ''))
         title = sess.get('title', f'对话{i+1}')
-        safe_id = uid.replace(':', '_')
+        safe_id = safe_conversation_id(uid) if uid else 'unknown'
         msg_file = MSGS_DIR / f'{safe_id}.json'
 
-        if msg_file.exists():
+        if msg_file.exists() and not REFRESH:
             skipped += 1
             cached = json.loads(msg_file.read_text('utf-8'))
             log(f'  [{i+1:3d}/{len(sessions)}] SKIP ({len(cached)} msgs) {title[:50]}')

@@ -16,7 +16,9 @@ Monica.im does not provide an official data export. This tool reverse-engineers 
 ## Setup
 
 ```bash
-pip install playwright requests python-docx
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 playwright install chromium
 ```
 
@@ -33,6 +35,18 @@ python export.py
 # (Optional) Convert to Word
 python md_to_docx.py
 ```
+
+## Refresh cached data
+
+By default, the exporter reuses `data/sessions.json` and per-conversation message
+caches. To start a fresh export:
+
+```bash
+MONICA_REFRESH=1 python export.py
+```
+
+Do not commit `data/`, Markdown exports, DOCX exports, or `.env` files. They may
+contain account and conversation data.
 
 ## Output
 
